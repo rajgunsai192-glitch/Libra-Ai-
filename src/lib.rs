@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use worker::*;
 
 const MAX_TRIES: usize = 3;
@@ -34,12 +36,13 @@ struct Client {
     #[serde(default)]
     guidelines: String,
     #[serde(default)]
+    order_method: String,
+    #[serde(default)]
     banned_words: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct GenReq {
-    code: String,
     client: Client,
     goal: String,
     format: String,
@@ -132,10 +135,20 @@ fn validate(p: &Plan, target: Option<u32>, banned: &[String], lang: &str) -> Vec
         if p.shots.iter().any(|s| s.seconds == 0) {
             e.push("every shot needs at least 1 second".into());
         }
+        for (i, s) in p.shots.iter().enumerate() {
+            let words = s.dialogue.split_whitespace().count() as u32;
+            let max = s.seconds * 3 + 1;
+            if words > max {
+                e.push(format!("shot {} has {words} spoken words in {}s, too fast to say aloud; use at most {max}", i + 1, s.seconds));
+            }
+        }
     }
     for (i, s) in p.shots.iter().enumerate() {
         if s.visual.trim().is_empty() || s.lighting.trim().is_empty() {
             e.push(format!("shot {} needs both a visual and a lighting note", i + 1));
+        }
+        if s.dialogue.contains("...") || s.dialogue.contains('\u{2026}') {
+            e.push(format!("shot {} dialogue is unfinished (contains ...)", i + 1));
         }
     }
     if p.cast.is_empty() {
@@ -170,6 +183,12 @@ fn validate(p: &Plan, target: Option<u32>, banned: &[String], lang: &str) -> Vec
         let guj = spoken.chars().filter(|c| ('\u{0A80}'..='\u{0AFF}').contains(c)).count();
         if letters > 0 && guj * 100 / letters < 40 {
             e.push("the spoken lines must be written in Gujarati script".into());
+        }
+    }
+    if lang == "Roman Gujarati" {
+        let spoken = format!("{} {} {}", p.hook, p.cta, p.shots.iter().map(|s| s.dialogue.as_str()).collect::<Vec<_>>().join(" "));
+        if spoken.chars().any(|c| ('\u{0A80}'..='\u{0AFF}').contains(&c)) {
+            e.push("the spoken lines must be in English letters, not Gujarati script".into());
         }
     }
     e
@@ -208,12 +227,21 @@ async fn gemini(key: &str, model: &str, prompt: &str) -> Result<String> {
         .ok_or_else(|| Error::RustError("Gemini returned no text".into()))
 }
 
+fn lang_note(lang: &str) -> &'static str {
+    match lang {
+        "Gujarati" => "Gujarati, written in Gujarati script for all spoken lines and text",
+        "Roman Gujarati" => "Gujarati written in English letters (Roman script) the way people type it on WhatsApp. Do not use Gujarati script",
+        "Hinglish" => "Hinglish (Hindi and English mixed), written in Roman letters",
+        _ => "English",
+    }
+}
+
 fn build_prompt(r: &GenReq, direction: &str, spec: &str, fixes: &[String]) -> String {
     let c = &r.client;
     let mut p = format!(
-        "CLIENT\nBrand: {}\nIndustry: {}\nAudience: {}\nOffer: {}\nBrand tone: {}\nBrand guidelines: {}\nNever use these words: {}\n\nDIRECTION (internal, never mention it): {}\n\nFORMAT: {}\nLANGUAGE: {}\nEXTRA NOTES: {}\n",
+        "CLIENT\nBrand: {}\nIndustry: {}\nAudience: {}\nOffer: {}\nBrand tone: {}\nBrand guidelines: {}\nNever use these words: {}\nHow customers order (use ONLY this for the call to action; if empty, do not invent phone numbers, links or apps): {}\n\nDIRECTION (internal, never mention it): {}\n\nFORMAT: {}\nLANGUAGE: {}\nEXTRA NOTES: {}\n",
         c.brand, c.industry, c.audience, c.offer, c.tone, c.guidelines,
-        c.banned_words.join(", "), direction, spec, r.language, r.extra
+        c.banned_words.join(", "), c.order_method, direction, spec, lang_note(&r.language), r.extra
     );
     if !fixes.is_empty() {
         p.push_str("\nYour previous attempt failed these automatic checks. Fix every one:\n");
@@ -224,20 +252,127 @@ fn build_prompt(r: &GenReq, direction: &str, spec: &str, fixes: &[String]) -> St
     p
 }
 
+// ---------- auth: signed session tokens ----------
+
+type HmacSha256 = Hmac<Sha256>;
+const TOKEN_HOURS: u64 = 12;
+
+struct Auth {
+    agency: i32,
+    admin: bool,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+fn mac(secret: &str, msg: &str) -> HmacSha256 {
+    let mut m = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac accepts any key length");
+    m.update(msg.as_bytes());
+    m
+}
+
+fn key_hash(secret: &str, code: &str) -> String {
+    hex(&mac(secret, &format!("key:{}", code.trim())).finalize().into_bytes())
+}
+
+fn now_ms() -> u64 {
+    Date::now().as_millis()
+}
+
+fn make_token(secret: &str, agency: i32, admin: bool) -> String {
+    let exp = now_ms() + TOKEN_HOURS * 3_600_000;
+    let body = format!("{agency}.{}.{exp}", if admin { "a" } else { "u" });
+    let sig = hex(&mac(secret, &format!("tok:{body}")).finalize().into_bytes());
+    format!("{body}.{sig}")
+}
+
+fn read_token(secret: &str, token: &str) -> Option<Auth> {
+    let p: Vec<&str> = token.split('.').collect();
+    if p.len() != 4 {
+        return None;
+    }
+    let body = format!("{}.{}.{}", p[0], p[1], p[2]);
+    mac(secret, &format!("tok:{body}")).verify_slice(&unhex(p[3])?).ok()?;
+    let exp: u64 = p[2].parse().ok()?;
+    if exp < now_ms() {
+        return None;
+    }
+    Some(Auth { agency: p[0].parse().ok()?, admin: p[1] == "a" })
+}
+
+// ---------- database rows ----------
+
+#[derive(Deserialize)]
+struct ActiveRow { active: i32 }
+#[derive(Deserialize)]
+struct NameRow { id: i32, name: String }
+#[derive(Deserialize)]
+struct IdRow { id: i32 }
+#[derive(Deserialize)]
+struct PlanRow { plan: String }
+#[derive(Deserialize, Serialize)]
+struct ClientRow { id: i32, data: String }
+#[derive(Deserialize, Serialize)]
+struct ScriptRow { id: i32, brand: String, format: String, language: String, created_at: f64 }
+#[derive(Deserialize, Serialize)]
+struct AgencyRow { id: i32, name: String, active: i32, scripts: i32 }
+
 // ---------- routes ----------
 
 fn err(msg: &str, code: u16) -> Result<Response> {
     Ok(Response::from_json(&json!({ "error": msg }))?.with_status(code))
 }
 
-async fn generate(body: Value, env: &Env, code_ok: &dyn Fn(&str) -> bool) -> Result<Response> {
+async fn auth(body: &Value, secret: &str, db: &D1Database) -> Result<Option<Auth>> {
+    let Some(a) = read_token(secret, body["token"].as_str().unwrap_or("")) else { return Ok(None) };
+    if a.admin {
+        return Ok(Some(a));
+    }
+    let row = db
+        .prepare("SELECT active FROM agencies WHERE id = ?1")
+        .bind(&[a.agency.into()])?
+        .first::<ActiveRow>(None)
+        .await?;
+    Ok(match row {
+        Some(r) if r.active == 1 => Some(a),
+        _ => None,
+    })
+}
+
+async fn login(body: &Value, env: &Env, db: &D1Database, secret: &str) -> Result<Response> {
+    let code = body["code"].as_str().unwrap_or("").trim().to_string();
+    if code.is_empty() {
+        return err("invalid key", 401);
+    }
+    if let Ok(admin) = env.secret("ADMIN_KEY") {
+        if admin.to_string() == code {
+            return Response::from_json(&json!({"token": make_token(secret, 0, true), "role": "admin", "name": "Admin"}));
+        }
+    }
+    let row = db
+        .prepare("SELECT id, name FROM agencies WHERE key_hash = ?1 AND active = 1")
+        .bind(&[key_hash(secret, &code).as_str().into()])?
+        .first::<NameRow>(None)
+        .await?;
+    match row {
+        Some(r) => Response::from_json(&json!({"token": make_token(secret, r.id, false), "role": "agency", "name": r.name})),
+        None => err("invalid key", 401),
+    }
+}
+
+async fn generate(body: Value, env: &Env, db: &D1Database, agency: i32) -> Result<Response> {
     let req: GenReq = match serde_json::from_value(body) {
         Ok(r) => r,
         Err(e) => return err(&format!("bad request: {e}"), 400),
     };
-    if !code_ok(&req.code) {
-        return err("invalid access key", 401);
-    }
     let Some(direction) = goal_direction(&req.goal) else { return err("unknown goal", 400) };
     let Some((target, spec)) = format_spec(&req.format) else { return err("unknown format", 400) };
     let model = clean_model(&req.model);
@@ -251,10 +386,20 @@ async fn generate(body: Value, env: &Env, code_ok: &dyn Fn(&str) -> bool) -> Res
             Ok(plan) => {
                 let problems = validate(&plan, target, &req.client.banned_words, &req.language);
                 if problems.is_empty() {
-                    return Response::from_json(&json!({
-                        "plan": plan,
-                        "checks": {"passed": true, "attempts": attempt}
-                    }));
+                    let plan_json = serde_json::to_string(&plan).unwrap_or_default();
+                    let _ = db
+                        .prepare("INSERT INTO scripts (agency_id, brand, format, language, plan, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+                        .bind(&[
+                            agency.into(),
+                            req.client.brand.as_str().into(),
+                            req.format.as_str().into(),
+                            req.language.as_str().into(),
+                            plan_json.as_str().into(),
+                            (now_ms() as f64).into(),
+                        ])?
+                        .run()
+                        .await;
+                    return Response::from_json(&json!({"plan": plan, "checks": {"passed": true, "attempts": attempt}}));
                 }
                 fixes = problems;
             }
@@ -262,11 +407,7 @@ async fn generate(body: Value, env: &Env, code_ok: &dyn Fn(&str) -> bool) -> Res
         }
     }
     // Nothing unverified is ever returned.
-    Ok(Response::from_json(&json!({
-        "error": "could not produce a script that passed every check",
-        "problems": fixes
-    }))?
-    .with_status(422))
+    Ok(Response::from_json(&json!({"error": "could not produce a script that passed every check", "problems": fixes}))?.with_status(422))
 }
 
 async fn route(mut req: Request, env: &Env) -> Result<Response> {
@@ -274,12 +415,106 @@ async fn route(mut req: Request, env: &Env) -> Result<Response> {
         return err("not found", 404);
     }
     let path = req.path();
-    let codes = env.secret("CODES")?.to_string();
-    let code_ok = |c: &str| codes.split(',').any(|x| !x.trim().is_empty() && x.trim() == c.trim());
     let body: Value = req.json().await?;
+    let db = env.d1("DB")?;
+    let secret = env.secret("SESSION_SECRET")?.to_string();
+
+    if path == "/login" {
+        return login(&body, env, &db, &secret).await;
+    }
+    let Some(a) = auth(&body, &secret, &db).await? else { return err("please sign in again", 401) };
+    let now = now_ms() as f64;
+
     match path.as_str() {
-        "/verify" => Response::from_json(&json!({"ok": code_ok(body["code"].as_str().unwrap_or(""))})),
-        "/generate" => generate(body, env, &code_ok).await,
+        "/generate" => generate(body, env, &db, a.agency).await,
+        "/clients/list" => {
+            let rows = db
+                .prepare("SELECT id, data FROM clients WHERE agency_id = ?1 ORDER BY updated_at DESC")
+                .bind(&[a.agency.into()])?
+                .all()
+                .await?
+                .results::<ClientRow>()?;
+            Response::from_json(&json!({"clients": rows}))
+        }
+        "/clients/save" => {
+            let data = body["client"].to_string();
+            if data.len() > 20000 {
+                return err("client data is too large", 400);
+            }
+            if let Some(id) = body["id"].as_i64() {
+                db.prepare("UPDATE clients SET data = ?1, updated_at = ?2 WHERE id = ?3 AND agency_id = ?4")
+                    .bind(&[data.as_str().into(), now.into(), (id as i32).into(), a.agency.into()])?
+                    .run()
+                    .await?;
+                Response::from_json(&json!({"id": id}))
+            } else {
+                let row = db
+                    .prepare("INSERT INTO clients (agency_id, data, updated_at) VALUES (?1, ?2, ?3) RETURNING id")
+                    .bind(&[a.agency.into(), data.as_str().into(), now.into()])?
+                    .first::<IdRow>(None)
+                    .await?;
+                Response::from_json(&json!({"id": row.map(|r| r.id)}))
+            }
+        }
+        "/clients/delete" => {
+            let id = body["id"].as_i64().unwrap_or(-1) as i32;
+            db.prepare("DELETE FROM clients WHERE id = ?1 AND agency_id = ?2")
+                .bind(&[id.into(), a.agency.into()])?
+                .run()
+                .await?;
+            Response::from_json(&json!({"ok": true}))
+        }
+        "/scripts/list" => {
+            let rows = db
+                .prepare("SELECT id, brand, format, language, created_at FROM scripts WHERE agency_id = ?1 ORDER BY id DESC LIMIT 30")
+                .bind(&[a.agency.into()])?
+                .all()
+                .await?
+                .results::<ScriptRow>()?;
+            Response::from_json(&json!({"scripts": rows}))
+        }
+        "/scripts/get" => {
+            let id = body["id"].as_i64().unwrap_or(-1) as i32;
+            let row = db
+                .prepare("SELECT plan FROM scripts WHERE id = ?1 AND agency_id = ?2")
+                .bind(&[id.into(), a.agency.into()])?
+                .first::<PlanRow>(None)
+                .await?;
+            match row {
+                Some(r) => Response::from_json(&json!({"plan": serde_json::from_str::<Value>(&r.plan).unwrap_or(Value::Null)})),
+                None => err("not found", 404),
+            }
+        }
+        "/admin/list" if a.admin => {
+            let rows = db
+                .prepare("SELECT id, name, active, (SELECT COUNT(*) FROM scripts WHERE agency_id = agencies.id) AS scripts FROM agencies ORDER BY id DESC")
+                .all()
+                .await?
+                .results::<AgencyRow>()?;
+            Response::from_json(&json!({"agencies": rows}))
+        }
+        "/admin/create" if a.admin => {
+            let name = body["name"].as_str().unwrap_or("").trim().to_string();
+            let code = body["code"].as_str().unwrap_or("").trim().to_string();
+            if name.is_empty() || code.len() < 10 {
+                return err("give a name and a key of at least 10 characters", 400);
+            }
+            let res = db
+                .prepare("INSERT INTO agencies (name, key_hash, active, created_at) VALUES (?1, ?2, 1, ?3)")
+                .bind(&[name.as_str().into(), key_hash(&secret, &code).as_str().into(), now.into()])?
+                .run()
+                .await;
+            match res {
+                Ok(_) => Response::from_json(&json!({"ok": true})),
+                Err(_) => err("that key is already in use", 409),
+            }
+        }
+        "/admin/toggle" if a.admin => {
+            let id = body["id"].as_i64().unwrap_or(-1) as i32;
+            let on: i32 = if body["active"].as_bool().unwrap_or(false) { 1 } else { 0 };
+            db.prepare("UPDATE agencies SET active = ?1 WHERE id = ?2").bind(&[on.into(), id.into()])?.run().await?;
+            Response::from_json(&json!({"ok": true}))
+        }
         _ => err("not found", 404),
     }
 }
