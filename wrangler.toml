@@ -8,4 +8,4 @@ command = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -t was
 [[d1_databases]]
 binding = "DB"
 database_name = "libra-ai-db"
-database_id = "791b5ccb-c23a-4d3e"
+database_id = "791b5ccb-c23a-4d3e-8127-0dcbb227867c"
