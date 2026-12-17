@@ -216,10 +216,12 @@ async fn gemini(key: &str, model: &str, prompt: &str) -> Result<String> {
     let req = Request::new_with_init(&url, &init)?;
     let mut res = Fetch::Request(req).send().await?;
     let status = res.status_code();
-    let v: Value = res.json().await?;
+    let raw = res.text().await?;
+    let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if status >= 400 {
         let msg = v["error"]["message"].as_str().unwrap_or("Gemini returned an error");
-        return Err(Error::RustError(msg.to_string()));
+        let busy = matches!(status, 404 | 429 | 500 | 502 | 503 | 504);
+        return Err(Error::RustError(if busy { format!("BUSY:{msg}") } else { msg.to_string() }));
     }
     v["candidates"][0]["content"]["parts"][0]["text"]
         .as_str()
@@ -234,6 +236,30 @@ fn lang_note(lang: &str) -> &'static str {
         "Hinglish" => "Hinglish (Hindi and English mixed), written in Roman letters",
         _ => "English",
     }
+}
+
+// Tries the chosen model first, then backups, when Google reports it busy, limited or missing.
+async fn gemini_with_fallback(key: &str, model: &str, prompt: &str) -> Result<String> {
+    let mut models: Vec<String> = vec![model.to_string()];
+    for m in ["gemini-3.5-flash-lite", "gemini-3.5-flash"] {
+        if !models.iter().any(|x| x == m) {
+            models.push(m.to_string());
+        }
+    }
+    let mut last: Option<Error> = None;
+    for m in &models {
+        match gemini(key, m, prompt).await {
+            Ok(t) => return Ok(t),
+            Err(e) => {
+                if e.to_string().starts_with("BUSY:") {
+                    last = Some(e);
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| Error::RustError("BUSY:no model available".into())))
 }
 
 fn build_prompt(r: &GenReq, direction: &str, spec: &str, fixes: &[String]) -> String {
@@ -381,13 +407,21 @@ async fn generate(body: Value, env: &Env, db: &D1Database, agency: i32) -> Resul
     let mut fixes: Vec<String> = Vec::new();
     for attempt in 1..=MAX_TRIES {
         let prompt = build_prompt(&req, direction, spec, &fixes);
-        let text = gemini(&key, &model, &prompt).await?;
+        let text = match gemini_with_fallback(&key, &model, &prompt).await {
+            Ok(t) => t,
+            Err(e) => {
+                if e.to_string().starts_with("BUSY:") {
+                    return err("The AI service is busy right now. Please try again in a minute.", 503);
+                }
+                return Err(e);
+            }
+        };
         match serde_json::from_str::<Plan>(text.trim()) {
             Ok(plan) => {
                 let problems = validate(&plan, target, &req.client.banned_words, &req.language);
                 if problems.is_empty() {
                     let plan_json = serde_json::to_string(&plan).unwrap_or_default();
-                    let _ = db
+                    let saved = db
                         .prepare("INSERT INTO scripts (agency_id, brand, format, language, plan, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
                         .bind(&[
                             agency.into(),
@@ -396,9 +430,10 @@ async fn generate(body: Value, env: &Env, db: &D1Database, agency: i32) -> Resul
                             req.language.as_str().into(),
                             plan_json.as_str().into(),
                             (now_ms() as f64).into(),
-                        ])?
-                        .run()
-                        .await;
+                        ]);
+                    if let Ok(stmt) = saved {
+                        let _ = stmt.run().await;
+                    }
                     return Response::from_json(&json!({"plan": plan, "checks": {"passed": true, "attempts": attempt}}));
                 }
                 fixes = problems;
