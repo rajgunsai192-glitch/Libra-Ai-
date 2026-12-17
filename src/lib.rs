@@ -413,7 +413,7 @@ async fn generate(body: Value, env: &Env, db: &D1Database, agency: i32) -> Resul
                 if e.to_string().starts_with("BUSY:") {
                     return err("The AI service is busy right now. Please try again in a minute.", 503);
                 }
-                return Err(e);
+                return Err(Error::RustError(format!("gemini call: {e}")));
             }
         };
         match serde_json::from_str::<Plan>(text.trim()) {
@@ -434,7 +434,7 @@ async fn generate(body: Value, env: &Env, db: &D1Database, agency: i32) -> Resul
                     if let Ok(stmt) = saved {
                         let _ = stmt.run().await;
                     }
-                    return Response::from_json(&json!({"plan": plan, "checks": {"passed": true, "attempts": attempt}}));
+                    return Response::from_json(&json!({"plan": plan, "checks": {"passed": true, "attempts": attempt}})).map_err(|e| Error::RustError(format!("building reply: {e}")));
                 }
                 fixes = problems;
             }
@@ -450,7 +450,7 @@ async fn route(mut req: Request, env: &Env) -> Result<Response> {
         return err("not found", 404);
     }
     let path = req.path();
-    let body: Value = req.json().await?;
+    let body: Value = req.json().await.map_err(|e| Error::RustError(format!("reading request body: {e}")))?;
     let db = env.d1("DB")?;
     let secret = env.secret("SESSION_SECRET")?.to_string();
 
@@ -461,7 +461,7 @@ async fn route(mut req: Request, env: &Env) -> Result<Response> {
     let now = now_ms() as f64;
 
     match path.as_str() {
-        "/generate" => generate(body, env, &db, a.agency).await,
+        "/generate" => generate(body, env, &db, a.agency).await.map_err(|e| Error::RustError(format!("generate step: {e}"))),
         "/clients/list" => {
             let rows = db
                 .prepare("SELECT id, data FROM clients WHERE agency_id = ?1 ORDER BY updated_at DESC")
